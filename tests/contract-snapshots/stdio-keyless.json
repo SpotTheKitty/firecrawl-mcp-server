@@ -13,10 +13,10 @@
     }
   },
   "tools": [
-    "firecrawl_scrape@40bd7d5ac064",
+    "firecrawl_scrape@c48a5368cce9",
     "firecrawl_map@7d8108e2e8e7",
     "firecrawl_search@2c80d5dd86b9",
-    "firecrawl_find_tools@8877bf94a3a2",
+    "firecrawl_find_tools@bc698c4a36cc",
     "firecrawl_crawl@d2a222d9d693",
     "firecrawl_check_crawl_status@723e60af703e",
     "firecrawl_agent@abee4c283b19",
@@ -32,12 +32,12 @@
     "firecrawl_monitor_run@5aaecda5b2c7",
     "firecrawl_monitor_checks@a2ea52047456",
     "firecrawl_monitor_check@64a3313cba8d",
-    "firecrawl_research_search_papers@35766df64334",
-    "firecrawl_research_inspect_paper@a6f87b19e613",
-    "firecrawl_research_related_papers@0eb420b8cf8d",
-    "firecrawl_research_read_paper@b0cd84d8908a",
+    "firecrawl_research_search_papers@731372e24a5b",
+    "firecrawl_research_inspect_paper@f4f068026a38",
+    "firecrawl_research_related_papers@05f402d3ea00",
+    "firecrawl_research_read_paper@7ac7a8adf9dd",
     "firecrawl_developer_search@e9810e540216",
-    "firecrawl_gov_search@b020bd420f91",
+    "firecrawl_gov_search@94a1c42e220b",
     "firecrawl_credit_usage@5b79f64c3f82"
   ],
   "calls": {

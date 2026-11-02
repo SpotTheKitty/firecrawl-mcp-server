@@ -1,5 +1,17 @@
 # Changelog
 
+## [3.37.0] - 2026-11-02
+
+### Added
+
+- `firecrawl_find_skills`, `firecrawl_read_skill`, `firecrawl_create_skill` and `firecrawl_update_skill` expose Alexandria skills the way `firecrawl_find_tools` exposes the catalogue. They call `firecrawl/find-skills`, `firecrawl/read-skill`, `firecrawl/create-skill` and `firecrawl/update-skill` through `POST /v2/scrape`, the same route as the Firecrawl CLI. Create and update take `sharing` (`private`, `team` or `public`). All four are free, need an API key, and are absent from keyless sessions and the search-only surface.
+- `firecrawl_list_provider_skills` and `firecrawl_read_provider_skill` read provider-published skills through `GET /exchange/provider-skills` and `GET /exchange/provider-skills/:provider/:plugin/:skill`, which the Firecrawl API forwards to Exchange `/v1/provider-skills`. Execution-only skills are omitted from the list.
+- `firecrawl_find_tools` and Alexandria discovery retry once when the API returns HTTP 503 `query_embed_unavailable`. The retry waits for `Retry-After` (usually 1 second) and never longer than 3 seconds. A second failure is returned as a retryable error and is not attempted again.
+
+### Changed
+
+- Tool descriptions name the merged catalogue prices and limits: Carbon Arc is 1000 credits a call; People Data Labs `person/enrich` and `person/identify` are 60 credits per successful call, and `person/search` and `person/bulk` are 50 credits per returned or matched record, with misses free; Influencers.club discovery is 45 credits per creator returned. Fiber's price stays on the tool's `creditsCost`. Government Index and Research Index calls are free within a daily plan limit (1000 a day on Free, Hobby and Standard, 2000 on Growth, unlimited on Scale and Enterprise).
+
 ## [3.36.0] - 2026-10-27
 
 ### Changed
