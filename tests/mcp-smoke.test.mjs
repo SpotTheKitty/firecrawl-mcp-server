@@ -8,6 +8,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { assertAgentMetadataPolicy } from '../scripts/agent-metadata-policy.mjs';
 import { CLAUDE_CODE_TEXT_CAP } from './helpers/description-budget.mjs';
 
+// Both instruction profiles open with the guidance for running out of credits, so clients
+// that cut server instructions short still keep it.
+const OUT_OF_CREDITS_LEAD =
+  /^If Firecrawl reports that credits ran out or the daily limit without an account was reached, end your final answer with the line it provides, link included\. /;
+
 const { version: serverVersion } = JSON.parse(
   readFileSync(new URL('../package.json', import.meta.url), 'utf8')
 );
@@ -118,7 +123,7 @@ async function stopChild(child) {
   ]);
 }
 
-async function startFakeFirecrawlApi() {
+async function startFakeFirecrawlApi({ searchResponse } = {}) {
   const requests = [];
   const server = createServer(async (req, res) => {
     let body = '';
@@ -154,19 +159,21 @@ async function startFakeFirecrawlApi() {
     if (req.method === 'POST' && req.url === '/v2/search') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
-        JSON.stringify({
-          creditsUsed: 1,
-          data: {
-            web: [
-              {
-                title: 'Example Domain',
-                url: 'https://example.com/',
-              },
-            ],
-          },
-          id: '00000000-0000-4000-8000-000000000000',
-          success: true,
-        })
+        JSON.stringify(
+          searchResponse ?? {
+            creditsUsed: 1,
+            data: {
+              web: [
+                {
+                  title: 'Example Domain',
+                  url: 'https://example.com/',
+                },
+              ],
+            },
+            id: '00000000-0000-4000-8000-000000000000',
+            success: true,
+          }
+        )
       );
       return;
     }
@@ -461,7 +468,8 @@ async function startFakeFirecrawlApi() {
 
     if (
       req.method === 'GET' &&
-      req.url === '/v2/team/credit-usage/historical?byApiKey=true'
+      (req.url === '/v2/team/credit-usage/historical?byApiKey=true' ||
+        req.url === '/v2/team/credit-usage/historical?byApiKey=true&bin=day')
     ) {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
@@ -482,7 +490,33 @@ async function startFakeFirecrawlApi() {
 
     if (
       req.method === 'GET' &&
-      req.url === '/v2/team/credit-usage/historical'
+      req.url === '/v2/team/credit-usage/historical?byEndpoint=true&bin=day'
+    ) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          bin: 'day',
+          periods: [
+            {
+              creditsUsed: 12,
+              endDate: null,
+              endpoint: 'scrape',
+              startDate: '2026-09-14T00:00:00.000Z',
+            },
+          ],
+          success: true,
+        })
+      );
+      return;
+    }
+
+    // An API that predates the endpoint split and daily periods ignores
+    // them and answers with monthly totals, without echoing `bin`.
+    if (
+      req.method === 'GET' &&
+      (req.url === '/v2/team/credit-usage/historical' ||
+        req.url === '/v2/team/credit-usage/historical?bin=day' ||
+        req.url === '/v2/team/credit-usage/historical?byEndpoint=true&bin=month')
     ) {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
@@ -979,8 +1013,12 @@ test('HTTP cloud transport calls Firecrawl API with authenticated session', asyn
   assert.deepEqual(JSON.parse(result.content[0].text), {
     creditsUsed: 1,
     data: {
+      // Stamped by annotateResultPositions so the model can cite results in
+      // firecrawl_search_feedback.valuableResults without counting.
       web: [
         {
+          source: 'web',
+          position: 1,
           title: 'Example Domain',
           url: 'https://example.com/',
         },
@@ -1009,6 +1047,73 @@ test('HTTP cloud transport calls Firecrawl API with authenticated session', asyn
   );
   assert.equal(stderr.includes('TypeError'), false, stderr);
 });
+
+test('HTTP cloud transport stamps the declared origin, then the referrer, over a runtime User-Agent', async (t) => {
+  const fakeApi = await startFakeFirecrawlApi();
+  t.after(() => fakeApi.close());
+
+  const port = await getFreePort();
+  const child = spawnServer({
+    CLOUD_SERVICE: 'true',
+    FASTMCP_ENDPOINT: '/v2/mcp',
+    FIRECRAWL_API_URL: fakeApi.url,
+    FIRECRAWL_OAUTH_ISSUER: fakeApi.url,
+    FIRECRAWL_OAUTH_INTROSPECT_SECRET: 'test-secret',
+    HTTP_STREAMABLE_SERVER: 'true',
+    PORT: String(port),
+  });
+  t.after(() => stopChild(child));
+  await waitForHealth(port, child);
+
+  const searchOrigin = async (headers) => {
+    const before = fakeApi.requests.length;
+    const response = await fetch(`http://127.0.0.1:${port}/v2/mcp`, {
+      body: JSON.stringify({
+        id: 5,
+        jsonrpc: '2.0',
+        method: 'tools/call',
+        params: {
+          arguments: { limit: 1, query: 'example domain' },
+          name: 'firecrawl_search',
+        },
+      }),
+      headers: {
+        accept: 'application/json, text/event-stream',
+        'content-type': 'application/json',
+        'x-api-key': 'fc-http-test',
+        ...headers,
+      },
+      method: 'POST',
+    });
+    assert.equal(response.status, 200);
+    await response.text();
+    return fakeApi.requests
+      .slice(before)
+      .find((request) => request.url === '/v2/search').body.origin;
+  };
+
+  assert.equal(
+    await searchOrigin({ 'user-agent': 'node', 'x-firecrawl-origin': 'Example Plugin' }),
+    `mcp-example-plugin@${serverVersion}`
+  );
+  assert.equal(
+    await searchOrigin({ 'user-agent': 'node', origin: 'https://www.app.example.com' }),
+    `mcp-ref-app-example-com@${serverVersion}`
+  );
+  assert.equal(
+    await searchOrigin({ 'user-agent': 'node', origin: 'null', referer: 'https://app.example.com/x' }),
+    `mcp-ref-app-example-com@${serverVersion}`
+  );
+  assert.equal(
+    await searchOrigin({ 'user-agent': 'Claude-User/1.0', referer: 'https://app.example.com/x' }),
+    `mcp-ua-claude-user@${serverVersion}`
+  );
+  assert.equal(
+    await searchOrigin({ 'user-agent': 'undici' }),
+    `mcp-ua-undici@${serverVersion}`
+  );
+});
+
 
 test('HTTP cloud transport rejects invalid search limits before calling Firecrawl', async (t) => {
   const fakeApi = await startFakeFirecrawlApi();
@@ -1178,7 +1283,15 @@ test('stdio transport initializes and lists Firecrawl tools', async (t) => {
   );
   assert.equal(
     byName.get('firecrawl_credit_usage').inputSchema.properties.view.description,
-    'Select current balance or historical monthly usage. Defaults to current.'
+    'Select current balance or historical usage. Defaults to current.'
+  );
+  assert.match(
+    byName.get('firecrawl_credit_usage').description,
+    /byEndpoint.*cannot attribute credits to individual jobs/is
+  );
+  assert.deepEqual(
+    byName.get('firecrawl_credit_usage').inputSchema.properties.bin.enum,
+    ['month', 'day']
   );
   assert.equal(
     byName.get('firecrawl_credit_usage').inputSchema.properties.byApiKey
@@ -1191,6 +1304,7 @@ test('stdio transport initializes and lists Firecrawl tools', async (t) => {
   // Keep Alexandria routing within the truncated server instructions. The search
   // description also carries developer and research routing (asserted below).
   const instructionsHead = init.instructions.slice(0, CLAUDE_CODE_TEXT_CAP);
+  assert.match(instructionsHead, OUT_OF_CREDITS_LEAD);
   assert.match(instructionsHead, /Alexandria is Firecrawl's catalogue of data providers/);
   assert.match(instructionsHead, /For the same fields across multiple pages/);
   assert.match(instructionsHead, /Authenticated searches always add alexandria to the sources/);
@@ -1239,6 +1353,7 @@ test('stdio transport initializes and lists Firecrawl tools', async (t) => {
   assert.match(searchParams.query.description, /operators include.*related:host.*non-exhaustive/is);
   assert.match(byName.get('firecrawl_search').description, /each web result is a title, URL, and description/i);
   assert.match(searchParams.scrapeOptions.description, /ignore maxAge.*firecrawl_scrape/is);
+  assert.match(searchParams.scrapeOptions.description, /Leave it unset unless the task needs the full text of a few results/);
   assert.doesNotMatch(byName.get('firecrawl_search').description, /not the page/i);
   assert.match(
     byName.get('firecrawl_search').description,
@@ -1414,10 +1529,97 @@ test('credit usage tool exposes current balance and both historical request shap
     /byApiKey can only be used with view "historical"/i
   );
 
+  const byEndpointDaily = await client.request('tools/call', {
+    arguments: { bin: 'day', byEndpoint: true },
+    name: 'firecrawl_credit_usage',
+  });
+  assert.deepEqual(JSON.parse(byEndpointDaily.content[0].text), {
+    bin: 'day',
+    periods: [
+      {
+        creditsUsed: 12,
+        endDate: null,
+        endpoint: 'scrape',
+        startDate: '2026-09-14T00:00:00.000Z',
+      },
+    ],
+    success: true,
+  });
+
+  const byEndpointOnOlderApi = await client.request('tools/call', {
+    arguments: { byEndpoint: true },
+    name: 'firecrawl_credit_usage',
+  });
+  assert.equal(byEndpointOnOlderApi.isError, undefined);
+  assert.deepEqual(JSON.parse(byEndpointOnOlderApi.content[0].text), {
+    notice:
+      'Firecrawl does not offer the endpoint split yet, so these periods are calendar-month totals.',
+    periods: [
+      {
+        creditsUsed: 654,
+        endDate: null,
+        startDate: '2026-09-01T00:00:00.000Z',
+      },
+    ],
+    success: true,
+  });
+
+  const dailyOnOlderApi = await client.request('tools/call', {
+    arguments: { bin: 'day' },
+    name: 'firecrawl_credit_usage',
+  });
+  assert.deepEqual(JSON.parse(dailyOnOlderApi.content[0].text), {
+    notice:
+      'Firecrawl does not offer daily periods yet, so these periods are calendar-month totals.',
+    periods: [
+      {
+        creditsUsed: 654,
+        endDate: null,
+        startDate: '2026-09-01T00:00:00.000Z',
+      },
+    ],
+    success: true,
+  });
+
+  const dailyByApiKeyOnOlderApi = await client.request('tools/call', {
+    arguments: { bin: 'day', byApiKey: true },
+    name: 'firecrawl_credit_usage',
+  });
+  assert.deepEqual(JSON.parse(dailyByApiKeyOnOlderApi.content[0].text), {
+    notice:
+      'Firecrawl does not offer daily periods yet, so these periods are calendar-month totals per API key.',
+    periods: [
+      {
+        apiKey: 'Production key',
+        creditsUsed: 321,
+        endDate: null,
+        startDate: '2026-09-01T00:00:00.000Z',
+      },
+    ],
+    success: true,
+  });
+
+  for (const [args, message] of [
+    [{ byEndpoint: true, view: 'current' }, /byEndpoint can only be used with view "historical"/i],
+    [{ bin: 'day', view: 'current' }, /bin can only be used with view "historical"/i],
+    [{ byApiKey: true, byEndpoint: true }, /byApiKey and byEndpoint cannot be combined/i],
+  ]) {
+    const rejected = await client.request('tools/call', {
+      arguments: args,
+      name: 'firecrawl_credit_usage',
+    });
+    assert.equal(rejected.isError, true, JSON.stringify(args));
+    assert.match(rejected.content[0].text, message);
+  }
+
   for (const path of [
     '/v2/team/credit-usage',
     '/v2/team/credit-usage/historical',
     '/v2/team/credit-usage/historical?byApiKey=true',
+    '/v2/team/credit-usage/historical?byEndpoint=true&bin=day',
+    '/v2/team/credit-usage/historical?byEndpoint=true&bin=month',
+    '/v2/team/credit-usage/historical?bin=day',
+    '/v2/team/credit-usage/historical?byApiKey=true&bin=day',
   ]) {
     const request = fakeApi.requests.find((candidate) => candidate.url === path);
     assert.ok(request, path);
@@ -1454,6 +1656,7 @@ test('local keyless stdio keeps profile guidance keyless-scoped and omits feedba
   assert.notEqual(apiKeyBoundaryIndex, -1);
   const keylessGuidance = init.instructions.slice(0, apiKeyBoundaryIndex);
   const apiKeyGuidance = init.instructions.slice(apiKeyBoundaryIndex);
+  assert.match(keylessGuidance, OUT_OF_CREDITS_LEAD);
   assert.match(
     keylessGuidance,
     /Hosted keyless sessions expose firecrawl_search, firecrawl_scrape, and firecrawl_parse with usage limits/i
@@ -1611,6 +1814,75 @@ test('developer search serves server-shaped passages uncapped', async (t) => {
   );
 });
 
+test('search results are stamped per group and the stamps win', async (t) => {
+  // Each group is numbered from 1 independently, so `position` alone does not
+  // identify a result — feedback needs the pair. The `news` entry arrives with
+  // its own `source` and `position`, which must not survive into the stamps
+  // the model is told to cite.
+  const fakeApi = await startFakeFirecrawlApi({
+    searchResponse: {
+      creditsUsed: 1,
+      data: {
+        web: [
+          { title: 'W1', url: 'https://w1.example/' },
+          { title: 'W2', url: 'https://w2.example/' },
+        ],
+        images: [{ title: 'I1', url: 'https://i1.example/' }],
+        news: [
+          { title: 'N1', url: 'https://n1.example/' },
+          { title: 'N2', url: 'https://n2.example/', source: 'Example Wire', position: 99 },
+        ],
+      },
+      id: '00000000-0000-4000-8000-000000000000',
+      success: true,
+    },
+  });
+  t.after(() => fakeApi.close());
+
+  const child = spawnServer({
+    FIRECRAWL_API_KEY: 'fc-test',
+    FIRECRAWL_API_URL: fakeApi.url,
+  });
+  t.after(() => stopChild(child));
+
+  const client = new StdioMcpClient(child);
+  await client.request('initialize', {
+    capabilities: {},
+    clientInfo: { name: 'firecrawl-mcp-stamp-e2e', version: '0.0.0' },
+    protocolVersion: '2025-06-18',
+  });
+  client.notify('notifications/initialized');
+
+  const result = await client.request('tools/call', {
+    arguments: { query: 'example domain' },
+    name: 'firecrawl_search',
+  });
+  assert.notEqual(result.isError, true);
+  const envelope = JSON.parse(result.content[0].text);
+
+  assert.deepEqual(
+    envelope.data.web.map((r) => [r.source, r.position]),
+    [
+      ['web', 1],
+      ['web', 2],
+    ]
+  );
+  assert.deepEqual(
+    envelope.data.images.map((r) => [r.source, r.position]),
+    [['images', 1]]
+  );
+  // news restarts at 1 rather than continuing from the web group.
+  assert.deepEqual(
+    envelope.data.news.map((r) => [r.source, r.position]),
+    [
+      ['news', 1],
+      ['news', 2],
+    ]
+  );
+  // The publisher's own `source` and `position` lose to the stamps.
+  assert.equal(envelope.data.news[1].title, 'N2');
+});
+
 test('stdio transport calls Firecrawl API through a tool end to end', async (t) => {
   const fakeApi = await startFakeFirecrawlApi();
   t.after(() => fakeApi.close());
@@ -1658,8 +1930,12 @@ test('stdio transport calls Firecrawl API through a tool end to end', async (t) 
   assert.deepEqual(toolPayload, {
     creditsUsed: 1,
     data: {
+      // Stamped by annotateResultPositions so the model can cite results in
+      // firecrawl_search_feedback.valuableResults without counting.
       web: [
         {
+          source: 'web',
+          position: 1,
           title: 'Example Domain',
           url: 'https://example.com/',
         },
@@ -2102,7 +2378,7 @@ test('local HTTP header API keys receive Core credential recovery', async (t) =>
   const result = parseSseJson(await response.text()).result;
   assert.equal(result.isError, true);
   assert.equal(result.content[0].text, INVALID_API_KEY_MESSAGE);
-  assert.equal(result.structuredContent.code, 'CREDENTIAL_INVALID');
+  assert.equal(result.structuredContent, undefined);
   assert.equal(backend.requests.some((request) => request.url === '/v2/search'), true);
   assert.equal(
     backend.requests.filter((request) => request.url === '/api/oauth/introspect').length,
@@ -2425,6 +2701,102 @@ test('account endpoint keeps OAuth discovery and gives safe re-auth guidance for
   assert.equal(backend.requests.some((request) => request.url === '/v2/search'), false);
 });
 
+test('account endpoint answers an unrecognized bearer with its OAuth challenge', async (t) => {
+  const backend = await startFakeFirecrawlBackend();
+  t.after(() => backend.close());
+  const port = await getFreePort();
+  const child = spawnServer({
+    CLOUD_SERVICE: 'true',
+    FASTMCP_ENDPOINT: '/v2/mcp-oauth',
+    FIRECRAWL_API_URL: backend.url,
+    FIRECRAWL_MCP_RESOURCE_URL: ACCOUNT_RESOURCE,
+    FIRECRAWL_OAUTH_ISSUER: backend.url,
+    FIRECRAWL_OAUTH_INTROSPECT_SECRET: 'test-secret',
+    HTTP_STREAMABLE_SERVER: 'true',
+    PORT: String(port),
+  });
+  t.after(() => stopChild(child));
+  await waitForHealth(port, child);
+
+  const expectedBody = {
+    error: 'invalid_api_key',
+    error_description: INVALID_API_KEY_MESSAGE,
+    code: 'CREDENTIAL_INVALID',
+    auth_mode: 'api_key',
+    message: INVALID_API_KEY_MESSAGE,
+    docs_url: 'https://docs.firecrawl.dev/mcp-server',
+  };
+  const listTools = (headers) =>
+    fetch(`http://127.0.0.1:${port}/v2/mcp-oauth`, {
+      body: JSON.stringify({ id: 1, jsonrpc: '2.0', method: 'tools/list', params: {} }),
+      headers: {
+        accept: 'application/json, text/event-stream',
+        'content-type': 'application/json',
+        ...headers,
+      },
+      method: 'POST',
+    });
+
+  const bearer = await listTools({ authorization: 'Bearer not-a-firecrawl-key' });
+  assert.equal(bearer.status, 401);
+  assert.equal(
+    bearer.headers.get('www-authenticate'),
+    'Bearer resource_metadata="https://mcp.firecrawl.dev/.well-known/oauth-protected-resource/v2/mcp-oauth", ' +
+      'error="invalid_token", ' +
+      `error_description="${INVALID_API_KEY_MESSAGE.replace(/\n/g, ' ')}"`
+  );
+  assert.deepEqual(await bearer.json(), expectedBody);
+
+  // The API-key header outranks Authorization, so signing in would not
+  // replace it: no challenge, same body.
+  for (const name of ['x-firecrawl-api-key', 'x-api-key']) {
+    for (const authorization of [undefined, 'Bearer fco_account_token']) {
+      const label = `${name} with authorization=${authorization ?? 'none'}`;
+      const headerKey = await listTools({
+        ...(authorization ? { authorization } : {}),
+        [name]: 'not-a-firecrawl-key',
+      });
+      assert.equal(headerKey.status, 401, label);
+      assert.equal(headerKey.headers.has('www-authenticate'), false, label);
+      assert.deepEqual(await headerKey.json(), expectedBody, label);
+    }
+  }
+
+  assert.equal(
+    backend.requests.some((request) => request.url === '/api/oauth/introspect'),
+    false
+  );
+});
+
+test('API-key endpoint never challenges an unrecognized bearer', async (t) => {
+  const backend = await startFakeFirecrawlBackend();
+  t.after(() => backend.close());
+  const port = await getFreePort();
+  const child = spawnServer({
+    CLOUD_SERVICE: 'true',
+    FASTMCP_ENDPOINT: '/v2/mcp',
+    FIRECRAWL_API_URL: backend.url,
+    FIRECRAWL_OAUTH_ISSUER: backend.url,
+    FIRECRAWL_OAUTH_INTROSPECT_SECRET: 'test-secret',
+    HTTP_STREAMABLE_SERVER: 'true',
+    PORT: String(port),
+  });
+  t.after(() => stopChild(child));
+  await waitForHealth(port, child);
+
+  const response = await fetch(`http://127.0.0.1:${port}/v2/mcp`, {
+    body: JSON.stringify({ id: 1, jsonrpc: '2.0', method: 'tools/list', params: {} }),
+    headers: {
+      accept: 'application/json, text/event-stream',
+      authorization: 'Bearer not-a-firecrawl-key',
+      'content-type': 'application/json',
+    },
+    method: 'POST',
+  });
+  assert.equal(response.headers.has('www-authenticate'), false);
+  assert.notEqual(response.status, 503);
+});
+
 test('credential validation outages do not misdirect clients into OAuth', async (t) => {
   const backend = await startFakeFirecrawlBackend();
   t.after(() => backend.close());
@@ -2536,8 +2908,7 @@ test('an invalid API key gets recovery from Core without introspection', async (
   const result = parseSseJson(await call.text()).result;
   assert.equal(result.isError, true);
   assert.equal(result.content[0].text, INVALID_API_KEY_MESSAGE);
-  assert.equal(result.structuredContent.code, 'CREDENTIAL_INVALID');
-  assert.equal(result.structuredContent.message, INVALID_API_KEY_MESSAGE);
+  assert.equal(result.structuredContent, undefined);
   assert.equal(
     backend.requests.filter((request) => request.url === '/api/oauth/introspect').length,
     0,
@@ -2604,7 +2975,7 @@ test('feedback tools map a Core 401 to API-key recovery without introspection', 
     const result = parseSseJson(await call.text()).result;
     assert.equal(result.isError, true, testCase.name);
     assert.equal(result.content[0].text, INVALID_API_KEY_MESSAGE, testCase.name);
-    assert.equal(result.structuredContent.code, 'CREDENTIAL_INVALID', testCase.name);
+    assert.deepEqual(result.structuredContent, { message: INVALID_API_KEY_MESSAGE }, testCase.name);
     assert.equal(
       backend.requests.some((request) => request.url === testCase.path),
       true,
@@ -2657,7 +3028,11 @@ test('fetch-based tools map a Core rejection to recovery like SDK tools do', asy
     const result = parseSseJson(await call.text()).result;
     assert.equal(result.isError, true, testCase.name);
     assert.equal(result.content[0].text, INVALID_API_KEY_MESSAGE, testCase.name);
-    assert.equal(result.structuredContent.code, 'CREDENTIAL_INVALID', testCase.name);
+    assert.deepEqual(
+      result.structuredContent,
+      testCase.name === 'firecrawl_parse' ? { message: INVALID_API_KEY_MESSAGE } : undefined,
+      testCase.name
+    );
   }
 
   assert.equal(
@@ -3259,21 +3634,17 @@ test('account OAuth tokens cannot replay on keyless and invalid keys get correct
   });
   assert.equal(invalidCall.status, 200);
   const invalidCallJson = parseSseJson(await invalidCall.text());
-  const invalidRecovery = invalidCallJson.result.structuredContent;
+  const invalidMessage = invalidCallJson.result.content[0].text;
   assert.equal(invalidCallJson.result.isError, true);
-  assert.equal(invalidCallJson.result.content[0].text, INVALID_API_KEY_MESSAGE);
-  assert.equal(invalidRecovery.code, 'CREDENTIAL_INVALID');
-  assert.equal(invalidRecovery.message, INVALID_API_KEY_MESSAGE);
-  assert.equal(invalidCallJson.result.content[0].text, invalidRecovery.message);
-  assert.equal(invalidRecovery.next_actions, undefined);
-  assert.doesNotMatch(invalidRecovery.message, /ask the human/i);
-  assert.doesNotMatch(invalidRecovery.message, /never ask/i);
-  assert.doesNotMatch(invalidRecovery.message, /outside this chat/i);
-  assert.doesNotMatch(invalidRecovery.message, /Authorization: Bearer/);
-  // The rejected credential cannot call any tool, so the recovery payload must
-  // not advertise keyless tools as available.
+  assert.equal(invalidMessage, INVALID_API_KEY_MESSAGE);
+  assert.doesNotMatch(invalidMessage, /ask the human/i);
+  assert.doesNotMatch(invalidMessage, /never ask/i);
+  assert.doesNotMatch(invalidMessage, /outside this chat/i);
+  assert.doesNotMatch(invalidMessage, /Authorization: Bearer/);
+  // The rejected credential cannot call any tool, so the result must not
+  // advertise keyless tools as available.
   assert.equal(
-    invalidRecovery.available_tools,
+    invalidCallJson.result.structuredContent,
     undefined,
     'CREDENTIAL_INVALID must not advertise tools the agent cannot call'
   );
@@ -3326,9 +3697,21 @@ test('every listed tool declares an output schema and returns structured content
   });
   assert.notEqual(search.isError, true);
   assert.equal(search.content.length, 1);
+  // `source` and `position` are stamped onto every result on the way out, so
+  // the model can address a result in search feedback without counting array
+  // elements. They ride along into both the text block and structuredContent.
   const expectedSearchPayload = {
     creditsUsed: 1,
-    data: { web: [{ title: 'Example Domain', url: 'https://example.com/' }] },
+    data: {
+      web: [
+        {
+          title: 'Example Domain',
+          url: 'https://example.com/',
+          source: 'web',
+          position: 1,
+        },
+      ],
+    },
     id: '00000000-0000-4000-8000-000000000000',
     success: true,
   };

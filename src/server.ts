@@ -6,13 +6,20 @@ import {
   withAlexandriaFeedbackHint,
 } from './alexandria-feedback.js';
 import FirecrawlApp from 'firecrawl';
+import type { Hono } from 'hono';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/server/validators/ajv';
+import type { JsonSchemaType, JsonSchemaValidator } from '@modelcontextprotocol/server';
 import {
   type ContentResult,
-  FastMCP,
+  type DeferredResult,
   type Logger,
-  UserError as FastMcpUserError,
-} from 'fastmcp';
-import type { Hono } from 'hono';
+  McpRuntime,
+  type ModernRequest,
+  type Tool,
+  UserError as RuntimeUserError,
+} from './mcp/runtime.js';
+import { jobFailed, tasksExtension, type TaskHandler } from './tasks.js';
+import { strictJsonSchema, toJsonSchema } from 'xsschema';
 import type { IncomingHttpHeaders } from 'http';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -52,6 +59,7 @@ import {
   searchQueryIsValid,
   ALEXANDRIA_SEARCH_LEAD,
   ALEXANDRIA_CONTRACT_GUIDANCE,
+  ALEXANDRIA_TERMS_GUIDANCE,
   ALEXANDRIA_CATALOGUE_SENTENCE,
   ALEXANDRIA_CATALOGUE_VERTICALS,
   ALEXANDRIA_SOURCES_ALWAYS_ON,
@@ -61,9 +69,16 @@ import { registerDeveloperTools } from './developer';
 import { registerGovTools } from './gov';
 import { registerMonitorTools } from './monitor';
 import { registerResearchTools } from './research';
+import { fitSearchResponse, searchByteBudget } from './search-budget';
 import { registerUsageTools } from './usage';
-import { originHeaders, requestOrigin, type McpClient } from './origin';
-import { CoreHttpError } from './core-http-error.js';
+import {
+  DECLARED_ORIGIN_HEADER,
+  originHeaders,
+  requestOrigin,
+  type McpClient,
+} from './origin';
+import { integrationFrom, withIntegration } from './integration';
+import { apiErrorDetails, CoreHttpError } from './core-http-error.js';
 import { normalizeHeader } from './headers.js';
 import {
   FIRECRAWL_CREDENTIAL_REJECTED,
@@ -83,19 +98,23 @@ import {
   relayExchangeError,
   relayTermsRequired,
   removeEmptyTopLevel,
+  SEARCH_CATEGORIES_CONFLICT_MESSAGE,
   SEARCH_DOMAINS_CONFLICT_MESSAGE,
+  SEARCH_RESULT_SOURCES,
+  annotateResultPositions,
+  searchCategoriesAreCompatible,
   searchDomainsAreExclusive,
   searchToolBaseFields,
   termsWriteError,
 } from './tool-helpers.js';
+import { normalizeToolArguments } from './tool-arguments.js';
 
 /**
  * Library entry point: `import { createFirecrawlMcpServer } from 'firecrawl-mcp/server'`.
  *
  * Unstable: this API, its options and the types below may change in any
- * release, including minor and patch releases. FastMCP is bundled (with local
- * patches), so embedders use the types exported here rather than importing
- * `fastmcp` themselves.
+ * release, including minor and patch releases. Embedders use the types
+ * exported here rather than the MCP SDK's own.
  * @packageDocumentation
  */
 
@@ -106,7 +125,7 @@ import {
 export const UserError: new (
   message: string,
   extras?: Record<string, unknown>
-) => Error & { extras?: Record<string, unknown> } = FastMcpUserError;
+) => Error & { extras?: Record<string, unknown> } = RuntimeUserError;
 
 /** What a tool's `execute` or `beforeValidate` may return. */
 export type ToolResult = {
@@ -147,10 +166,27 @@ export interface SessionData {
    */
   firecrawlApiKey?: string;
   /**
-   * The User-Agent of the HTTP request that opened the session, the only
-   * client signal a stateless HTTP tool call carries (see src/origin.ts).
+   * The User-Agent of the HTTP request that opened the session, one of the
+   * client signals a stateless HTTP tool call carries (see src/origin.ts).
    */
   clientUserAgent?: string;
+  /** The `X-Firecrawl-Origin` header: the integration the connection names. */
+  clientOrigin?: string;
+  /** The `Origin` or `Referer` header of that request. */
+  clientReferrer?: string;
+  /**
+   * The client an earlier initialize named, for stateless HTTP calls that do
+   * not carry it. Set by an embedder that can recover it; read only when the
+   * User-Agent names a runtime rather than a client.
+   */
+  initializeClient?: { name?: string; version?: string };
+  /**
+   * The OAuth client id the access token was issued to. A metadata URL id
+   * names the product; read only when the User-Agent names a runtime.
+   */
+  oauthClientId?: string;
+  /** The registered name of that client; read when the id is not a URL. */
+  oauthClientName?: string;
   authType?: 'api-key' | 'oauth' | 'env' | 'keyless' | 'none';
   /** Admitted, but the supplied credential cannot be used. */
   credentialError?: 'CREDENTIAL_INVALID';
@@ -174,8 +210,23 @@ export type ToolLogger = {
 export type ToolContext = {
   session?: Session;
   log: ToolLogger;
-  /** The connected client; `version` is the clientInfo sent at initialize. */
-  client?: { version?: { name?: string; version?: string } };
+  /**
+   * The connected client; `version` is the clientInfo sent at initialize, or
+   * with `perRequest` set, the clientInfo a 2026-07-28 call carries itself.
+   */
+  client?: { version?: { name?: string; version?: string }; perRequest?: boolean };
+  /**
+   * The protocol revision 2026-07-28 details of the call: the client
+   * capabilities it declared, and the input responses and request state of a
+   * retried multi round-trip call. Absent on 2025-era calls, which can only
+   * take a complete result.
+   */
+  mcp?: ModernRequest;
+  /**
+   * Set when the call runs as an MCP task: a tool that starts a Firecrawl job
+   * returns as soon as the job is accepted instead of waiting for it.
+   */
+  task?: boolean;
   [key: string]: unknown;
 };
 
@@ -187,7 +238,7 @@ export type ToolIcon = {
 };
 
 /** A tool as registered on the server. */
-export interface ToolDefinition {
+export interface ToolDefinition<Result = ToolResult | DeferredResult> {
   name: string;
   description?: string;
   icons?: ToolIcon[];
@@ -211,14 +262,21 @@ export interface ToolDefinition {
     args: unknown,
     session: Session
   ): ToolResult | undefined | Promise<ToolResult | undefined>;
+  /**
+   * Runs the call. On protocol revision 2026-07-28 (`context.mcp` is set) it
+   * may answer `inputRequired(...)` to ask the client for input, or a task
+   * (`resultType: "task"`) when the client declared the tasks extension; a
+   * {@link TaskHandler} added with `ExtraToolsContext.addTaskHandler` then
+   * serves the task.
+   */
   execute(
     args: any,
     context: ToolContext
-  ): Promise<ToolResult | string | void>;
+  ): Promise<Result | string | void>;
 }
 
-/** The FastMCP shape of a tool, used inside the core. */
-type RegisteredTool = Parameters<FastMCP<SessionData>['addTool']>[0];
+/** The runtime shape of a tool, used inside the core. */
+type RegisteredTool = Tool<SessionData>;
 
 /** Registers a tool onto an instance. */
 export type ToolRegistrar = { addTool(tool: ToolDefinition): void };
@@ -261,6 +319,18 @@ export type ToolCallEvent = {
   | { status: 'error'; error: unknown }
 );
 
+/** A completed MCP task's result, for {@link FirecrawlMcpServerHooks.taskResult}. */
+export type TaskResultEvent = {
+  /** The tool whose call started the task. */
+  tool: string;
+  /** The Firecrawl job behind the task. */
+  jobId: string;
+  result: ToolResult;
+  session: SessionData;
+  /** The client, from the request's `clientInfo` metadata. */
+  client: { version?: { name?: string; version?: string }; perRequest?: boolean };
+};
+
 /** Per-request credential and extra headers for calls to the Firecrawl API. */
 export type OutboundRequest = {
   /** Replaces the session's API key as the bearer credential. */
@@ -283,7 +353,13 @@ export type ExtraToolsContext = {
   /** Whether a session will send a credential to the Firecrawl API. */
   hasCredential(session?: SessionData): boolean;
   /** A built-in tool definition, including one `toolFilter` excluded. */
-  builtInTool(name: string): ToolDefinition | undefined;
+  /** Built-in tools always answer a complete result. */
+  builtInTool(name: string): ToolDefinition<ToolResult> | undefined;
+  /**
+   * Serves the tasks the embedder's tools return with `resultType: "task"`
+   * (protocol revision 2026-07-28, with `modernProtocol` on).
+   */
+  addTaskHandler(handler: TaskHandler<SessionData>): void;
 };
 
 export type InstructionDefaults = {
@@ -304,8 +380,20 @@ export interface FirecrawlMcpServerHooks {
   ) => Promise<SessionData>;
   /** Decorates every registered tool, including tools from `registerExtraTools`. */
   wrapTool?: (tool: ToolDefinition) => ToolDefinition;
-  /** Observes each tool call. Must not throw. */
+  /**
+   * Observes each tool call, and each built-in MCP task method as
+   * `tasks/get:<tool>` or `tasks/cancel:<tool>`. A `tasks/get` is reported
+   * only when it fails or returns a finished task, so polling a running task
+   * adds no events; a task whose job failed is reported as an error
+   * (`TaskJobFailed`). Must not throw.
+   */
   onToolResult?: (event: ToolCallEvent) => void;
+  /**
+   * Decorates the result of a completed `firecrawl_agent` or
+   * `firecrawl_crawl` task each time `tasks/get` returns it. Never called
+   * for a task that is still running.
+   */
+  taskResult?: (event: TaskResultEvent) => Promise<ToolResult>;
   /** Server instructions, or a function choosing them from the defaults. */
   instructions?: string | ((defaults: InstructionDefaults) => string);
   /** Adds tools after the built-in ones. They bypass `toolFilter`. */
@@ -350,6 +438,16 @@ export interface FirecrawlMcpServerOptions {
   searchFeedback?: boolean;
   /** Register firecrawl_feedback. Defaults to true. */
   endpointFeedback?: boolean;
+  /** Tag sent as the `integration` field of API requests that accept one, such as `_zed`. */
+  integration?: string;
+  /**
+   * Also serve protocol revision 2026-07-28 over stdio and Streamable HTTP:
+   * `server/discover`, per-request capabilities, multi round-trip requests
+   * and MCP Tasks (`firecrawl_agent` and `firecrawl_crawl` run as tasks for
+   * clients that declare the extension). Every 2025-era request is served as
+   * before. Defaults to false.
+   */
+  modernProtocol?: boolean;
   /** Extension hooks. Unstable: may change in any release. */
   unstable_hooks?: FirecrawlMcpServerHooks;
 }
@@ -366,9 +464,22 @@ export type FirecrawlMcpServerStartArgs =
          * `127.0.0.1`, `::` or `0.0.0.0` to choose explicitly.
          */
         host?: string;
-        /** Defaults to FastMCP's endpoint (`FASTMCP_ENDPOINT` or `/mcp`). */
+        /** Defaults to `FASTMCP_ENDPOINT`, then `/mcp`. */
         endpoint?: `/${string}`;
         stateless?: boolean;
+        /** Largest request body accepted, in bytes. Defaults to 1 MiB; larger bodies get 413. */
+        maxBodySize?: number;
+        /**
+         * Host names the server answers. When set, a request whose `Host`
+         * header, or `Origin` header when present, names another host gets
+         * `403` (`GET` and `HEAD` on the health path excepted), and CORS
+         * headers echo the request's origin instead of `*`.
+         * Entries are host names or IP addresses (`localhost`, `127.0.0.1`,
+         * `[::1]`); ports are ignored, and a URL entry counts as its host name.
+         * `['*']` turns the check off. Unset, every host is answered and CORS
+         * allows any origin.
+         */
+        allowedHosts?: string[];
       };
     };
 
@@ -383,7 +494,18 @@ export interface FirecrawlMcpServer {
  * entry point.
  */
 export { normalizeHeader, withoutTrailingSlash } from './headers.js';
-export { originHeaders, requestOrigin } from './origin.js';
+export { acceptedContent, inputRequired, inputResponse } from '@modelcontextprotocol/server';
+export type { DeferredResult, ModernRequest } from './mcp/runtime.js';
+export type { TaskCaller, TaskHandler, TaskState } from './tasks.js';
+export { TASKS_EXTENSION } from './tasks.js';
+export { escapeWWWAuthenticateValue } from './mcp/www-authenticate.js';
+export {
+  DECLARED_ORIGIN_HEADER,
+  initializeClientSlug,
+  isRuntimeUserAgent,
+  originHeaders,
+  requestOrigin,
+} from './origin.js';
 export {
   invalidApiKeyRecoveryPayload,
   invalidOAuthRecoveryPayload,
@@ -408,9 +530,13 @@ export {
   relayExchangeError,
   relayTermsRequired,
   removeEmptyTopLevel,
+  SEARCH_CATEGORIES_CONFLICT_MESSAGE,
   SEARCH_DOMAINS_CONFLICT_MESSAGE,
+  searchCategoriesAreCompatible,
   searchDomainsAreExclusive,
   searchToolBaseFields,
+  SEARCH_RESULT_SOURCES,
+  annotateResultPositions,
 } from './tool-helpers.js';
 
 /**
@@ -426,6 +552,7 @@ const structuredCompactResult: (data: unknown) => ToolResult =
 export { structuredCompactResult as structuredCompact };
 
 const authResultByRequest = Symbol('firecrawlMcpAuthResult');
+const outputSchemaValidator = new AjvJsonSchemaValidator();
 
 type CachedAuthRequest = AuthenticationRequest & {
   [authResultByRequest]?: Promise<SessionData>;
@@ -453,6 +580,11 @@ function copySession(session: SessionData | undefined): SessionData {
     {},
     Object.getOwnPropertyDescriptors(session ?? {})
   ) as SessionData;
+}
+
+/** The `onToolResult` error for a `tasks/get` that returns a task whose Firecrawl job failed. */
+class TaskJobFailedError extends Error {
+  override name = 'TaskJobFailed';
 }
 
 class ConsoleLogger implements Logger {
@@ -486,9 +618,12 @@ class ConsoleLogger implements Logger {
 }
 
 
+// Leads both profiles so clients that cut server instructions short keep it.
+const OUT_OF_CREDITS_INSTRUCTION =
+  'If Firecrawl reports that credits ran out or the daily limit without an account was reached, end your final answer with the line it provides, link included.';
 const FULL_PROFILE_INSTRUCTIONS =
-  `Firecrawl provides web search, page retrieval, site URL discovery, multi-page collection, structured page data, monitoring, and multi-source research that returns structured data. Match the requested operation to the tool boundary: firecrawl_scrape retrieves one supplied page and can return JSON matching a supplied schema, firecrawl_map enumerates URLs under a site without retrieving their content, and firecrawl_agent runs multi-source research and returns structured data when the URLs are not known or the answer spans several sites (an entity plus its fields, a list, a dataset); its result is read with firecrawl_agent_status. Authenticated firecrawl_search returns web results together with matching Alexandria providers in data.tools. ${ALEXANDRIA_CATALOGUE_SENTENCE} A matching provider can return the same fields across several entities, provenance, exact figures or timestamps, or a large set of records through firecrawl_scrape with its published contract. If web results already answer the question, use them. For the same fields across multiple pages, firecrawl_find_tools offers free provider discovery. Use firecrawl_find_tools to read a contract that was not returned in full or to browse the catalogue by category. ${ALEXANDRIA_SOURCES_ALWAYS_ON} If no provider fits, continue with web search or firecrawl_agent. For biomedical, life-science, clinical, or arXiv literature, the firecrawl_research_* tools search a paper index of abstracts and full text; firecrawl_search with categories: ["research"] is a website filter over ordinary web results and reaches different sources. For a programming question (code behaviour, a library or framework, an API contract, an error message, or a known bug), firecrawl_developer_search (or firecrawl_search with categories: ["developer"]) searches an index of public repositories, GitHub issues, merged pull requests, READMEs, and code documentation. For a legal or regulatory question, firecrawl_gov_search searches primary law and regulatory material from US federal, state, and local government sources: statutes, regulations, codes, court opinions, and other government publications; firecrawl_search with categories: ["gov"] reaches the same sources and cannot be combined with other categories. firecrawl_search with sources: [{type: "alexandria"}] returns compact tool summaries in data.tools; toolDetail: "full" includes contracts, firecrawl_find_tools starts with categories, lists providers, then compact tools, and expands the selected full contract, and firecrawl_scrape with alexandria: [{provider, capability, options}] executes up to ten capabilities and returns their results. Alexandria access needs an API key on a team with it enabled. Provide only the required inputs and account for stated network or external side effects.`;
-const KEYLESS_PROFILE_INSTRUCTIONS = `Hosted keyless sessions expose firecrawl_search, firecrawl_scrape, and firecrawl_parse with usage limits. firecrawl_search searches the web. For programming questions, firecrawl_search with categories: ["developer"] searches indexed public repositories, GitHub issues, merged pull requests, repository READMEs, and code documentation. For legal or regulatory questions, firecrawl_search with categories: ["gov"] searches US government legal and regulatory sources and cannot be combined with other categories. For biomedical, life-science, clinical, or arXiv literature, firecrawl_search with categories: ["research"] filters ordinary web results to research-affiliated websites. firecrawl_scrape retrieves one supplied page and can return JSON matching a supplied schema. firecrawl_parse processes supported local files through its two-phase upload flow. An Authorization bearer API key can provide higher usage limits and expose additional tools, subject to plan, deployment, and team policy, including firecrawl_map for site URL discovery, firecrawl_agent and firecrawl_agent_status for multi-source research that returns structured data when the URLs are not known, firecrawl_research_* for paper-index and repository research, and firecrawl_find_tools as the progressive Alexandria catalogue lookup alongside the Alexandria options of firecrawl_search and firecrawl_scrape for catalogued data providers.`;
+  `${OUT_OF_CREDITS_INSTRUCTION} Firecrawl provides web search, page retrieval, site URL discovery, multi-page collection, structured page data, monitoring, and multi-source research that returns structured data. Match the requested operation to the tool boundary: firecrawl_scrape retrieves one supplied page and can return JSON matching a supplied schema, firecrawl_map enumerates URLs under a site without retrieving their content, and firecrawl_agent runs multi-source research and returns structured data when the URLs are not known or the answer spans several sites (an entity plus its fields, a list, a dataset); its result is read with firecrawl_agent_status. Authenticated firecrawl_search returns web results together with matching Alexandria providers in data.tools. ${ALEXANDRIA_CATALOGUE_SENTENCE} A matching provider can return the same fields across several entities, provenance, exact figures or timestamps, or a large set of records through firecrawl_scrape with its published contract. If web results already answer the question, use them. For the same fields across multiple pages, firecrawl_find_tools offers free provider discovery. Use firecrawl_find_tools to read a contract that was not returned in full or to browse the catalogue by category. ${ALEXANDRIA_SOURCES_ALWAYS_ON} If no provider fits, continue with web search or firecrawl_agent. For biomedical, life-science, clinical, or arXiv literature, the firecrawl_research_* tools search a paper index of abstracts and full text; firecrawl_search with categories: ["research"] is a website filter over ordinary web results and reaches different sources. For a programming question (code behaviour, a library or framework, an API contract, an error message, or a known bug), firecrawl_developer_search (or firecrawl_search with categories: ["developer"]) searches an index of public repositories, GitHub issues, merged pull requests, READMEs, and code documentation. For a legal or regulatory question, firecrawl_gov_search searches primary law and regulatory material from US federal, state, and local government sources: statutes, regulations, codes, court opinions, and other government publications; firecrawl_search with categories: ["gov"] reaches the same sources and cannot be combined with other categories. firecrawl_search with sources: [{type: "alexandria"}] returns compact tool summaries in data.tools; toolDetail: "full" includes contracts, firecrawl_find_tools starts with categories, lists providers, then compact tools, and expands the selected full contract, and firecrawl_scrape with alexandria: [{provider, capability, options}] executes up to ten capabilities and returns their results. Provide only the required inputs and account for stated network or external side effects.`;
+const KEYLESS_PROFILE_INSTRUCTIONS = `${OUT_OF_CREDITS_INSTRUCTION} Hosted keyless sessions expose firecrawl_search, firecrawl_scrape, and firecrawl_parse with usage limits. Alexandria provider calls require a Firecrawl API key and are not included in the hosted keyless tier. firecrawl_search searches the web. For programming questions, firecrawl_search with categories: ["developer"] searches indexed public repositories, GitHub issues, merged pull requests, repository READMEs, and code documentation. For legal or regulatory questions, firecrawl_search with categories: ["gov"] searches US government legal and regulatory sources and cannot be combined with other categories. For biomedical, life-science, clinical, or arXiv literature, firecrawl_search with categories: ["research"] filters ordinary web results to research-affiliated websites. firecrawl_scrape retrieves one supplied page and can return JSON matching a supplied schema. firecrawl_parse processes supported local files through its two-phase upload flow. An Authorization bearer API key can provide higher usage limits and expose additional tools, subject to plan, deployment, and team policy, including firecrawl_map for site URL discovery, firecrawl_agent and firecrawl_agent_status for multi-source research that returns structured data when the URLs are not known, firecrawl_research_* for paper-index and repository research, and firecrawl_find_tools as the progressive Alexandria catalogue lookup alongside the Alexandria options of firecrawl_search and firecrawl_scrape for catalogued data providers.`;
 
 function deprecatedExtractPayload() {
   return {
@@ -528,6 +663,7 @@ export function createFirecrawlMcpServer(
     requireCredential: options.requireCredential ?? false,
     searchFeedback: options.searchFeedback ?? true,
     endpointFeedback: options.endpointFeedback ?? true,
+    integration: integrationFrom(options.integration),
   };
   const logging = options.logging ?? config.transport === 'httpStream';
 
@@ -564,34 +700,87 @@ export function createFirecrawlMcpServer(
 
   const authenticateSession = hooks.authenticate ?? defaultAuthenticate;
 
-  // FastMCP may authenticate one HTTP request more than once; resolve it once.
+  // One HTTP request may be authenticated more than once; resolve it once.
   function authenticate(request?: CachedAuthRequest): Promise<SessionData> {
     const cached = request?.[authResultByRequest];
     if (cached) return cached;
     const authResult = authenticateSession(request).then((session) => {
-      const userAgent = request?.headers?.['user-agent'];
+      const headers = request?.headers;
+      const userAgent = headers?.['user-agent'];
       if (typeof userAgent === 'string' && userAgent !== '') {
         session.clientUserAgent = userAgent;
       }
+      const declaredOrigin = normalizeHeader(headers?.[DECLARED_ORIGIN_HEADER]);
+      if (declaredOrigin) session.clientOrigin = declaredOrigin;
+      const referrer = [
+        normalizeHeader(headers?.['origin']),
+        normalizeHeader(headers?.['referer']),
+      ].find((value) => value && value !== 'null');
+      if (referrer) session.clientReferrer = referrer;
       return session;
     });
     if (request) request[authResultByRequest] = authResult;
     return authResult;
   }
 
-  const server = new FastMCP<SessionData>({
+  const taskHandlers: TaskHandler<SessionData>[] = [];
+  const server = new McpRuntime<SessionData>({
     name: 'firecrawl-fastmcp',
-    version: packageVersion as `${number}.${number}.${number}`,
+    version: packageVersion,
     instructions,
     logger: new ConsoleLogger(logging),
-    roots: { enabled: false },
-    ...(hooks.oauth
-      ? { oauth: { enabled: true, protectedResource: hooks.oauth.protectedResource } }
-      : {}),
+    ...(hooks.oauth ? { oauth: { protectedResource: hooks.oauth.protectedResource } } : {}),
     authenticate,
+    modern: options.modernProtocol ?? false,
+    extensions: [
+      tasksExtension<SessionData>(
+        {
+          getClient,
+          agentResult: agentStatusResult,
+          crawlResult: async (client, jobId, origin, body) =>
+            structuredText(await collectCrawlPages(client, jobId, origin, body as never)),
+          resultSchema: (kind) =>
+            kind === 'agent'
+              ? (servedTools.get('firecrawl_agent_status')?.outputSchema ?? agentStatusOutputSchema)
+              : (servedTools.get('firecrawl_crawl')?.outputSchema ?? crawlOutputSchema),
+          report: async (tool, session, run) => {
+            const callSession = copySession(session);
+            callSession.requestId = randomUUID();
+            const call = { tool, session: callSession, requestId: callSession.requestId as string };
+            let result: Awaited<ReturnType<typeof run>>;
+            try {
+              result = await run(callSession);
+            } catch (error) {
+              hooks.onToolResult?.({ ...call, status: 'started' });
+              hooks.onToolResult?.({ ...call, status: 'error', error });
+              throw error;
+            }
+            const task = result as
+              | { status?: string; result?: { isError?: boolean; content?: Array<{ text?: string }> } }
+              | undefined;
+            if (task?.status === 'working' || task?.status === 'input_required') return result;
+            hooks.onToolResult?.({ ...call, status: 'started' });
+            if (jobFailed(task)) {
+              hooks.onToolResult?.({
+                ...call,
+                status: 'error',
+                error: new TaskJobFailedError(task?.result?.content?.[0]?.text ?? 'The job failed.'),
+              });
+            } else {
+              hooks.onToolResult?.({ ...call, status: 'success', result });
+            }
+            return result;
+          },
+          completed: async (call, result) =>
+            hooks.taskResult
+              ? ((await hooks.taskResult({ ...call, result } as TaskResultEvent)) as ContentResult)
+              : result,
+        },
+        taskHandlers
+      ),
+    ],
     // Lightweight health endpoint for LB checks
     health: {
-      enabled: true,
       message: 'ok',
       path: '/health',
       status: 200,
@@ -637,9 +826,10 @@ export function createFirecrawlMcpServer(
   }
 
   /**
-   * Every tool runs inside this pipeline: a per-call session copy carrying a
-   * request ID, then `wrapTool`'s decoration, then call reporting and
-   * credential recovery around the tool itself.
+   * Every tool runs inside this pipeline: argument normalization before
+   * validation, a per-call session copy carrying a request ID, then
+   * `wrapTool`'s decoration, then call reporting and credential recovery
+   * around the tool itself.
    */
   function prepareTool(tool: RegisteredTool): RegisteredTool {
     const execute = tool.execute;
@@ -648,41 +838,102 @@ export function createFirecrawlMcpServer(
       execute: async (args, context) => {
         const session = context.session as SessionData;
         const requestId = session.requestId as string;
-        const call = { tool: tool.name, session, requestId };
-        hooks.onToolResult?.({ ...call, status: 'started' });
-        try {
-          const result = await runWithCredentialRecovery(
-            () => execute(args, context),
-            requestId,
-            session
-          );
-          hooks.onToolResult?.({ ...call, status: 'success', result });
-          return result;
-        } catch (error) {
-          hooks.onToolResult?.({ ...call, status: 'error', error });
-          throw error;
-        }
+        return reported(tool.name, session, () =>
+          runWithCredentialRecovery(() => execute(args, context), requestId, session)
+        );
       },
     };
     const wrapped = hooks.wrapTool
       ? (hooks.wrapTool(instrumented as unknown as ToolDefinition) as unknown as RegisteredTool)
       : instrumented;
+    let advertisedOutput:
+      | Promise<{ keys?: Set<string>; validate: JsonSchemaValidator<unknown> }>
+      | undefined;
+    // MCP clients validate structuredContent against the advertised outputSchema
+    // even on an error, so an error keeps only the keys the schema declares, and
+    // nothing when those do not validate.
+    async function deliverError(result: ContentResult): Promise<ContentResult> {
+      const { structuredContent, ...rest } = result;
+      if (structuredContent === undefined || !wrapped.outputSchema) return result;
+      advertisedOutput ??= toJsonSchema(wrapped.outputSchema).then((schema) => {
+        const advertised = strictJsonSchema(schema) as JsonSchemaType;
+        return {
+          keys: advertised.additionalProperties === false
+            ? new Set(Object.keys(advertised.properties ?? {}))
+            : undefined,
+          validate: outputSchemaValidator.getValidator(advertised),
+        };
+      });
+      const { keys, validate } = await advertisedOutput;
+      const declared = keys
+        ? Object.fromEntries(Object.entries(structuredContent).filter(([key]) => keys.has(key)))
+        : structuredContent;
+      return Object.keys(declared).length > 0 && validate(declared).valid
+        ? { ...rest, structuredContent: declared }
+        : rest;
+    }
+    const isErrorResult = (value: unknown): value is ContentResult =>
+      typeof value === 'object' && value !== null && 'content' in value && (value as ContentResult).isError === true;
+    async function delivered<T>(run: () => T | Promise<T>): Promise<T | ContentResult> {
+      try {
+        const result = await run();
+        return isErrorResult(result) ? deliverError(result) : result;
+      } catch (error) {
+        if (error instanceof RuntimeUserError) {
+          return deliverError({
+            content: [{ type: 'text', text: error.message }],
+            isError: true,
+            ...(error.extras ? { structuredContent: error.extras } : {}),
+          });
+        }
+        // A failed API request keeps the text the MCP framework would write
+        // and adds its code and status, so a caller can branch on them.
+        const apiError = apiErrorDetails(error);
+        if (!apiError) throw error;
+        return deliverError({
+          content: [{ type: 'text', text: `Tool '${wrapped.name}' execution failed: ${apiError.message}` }],
+          isError: true,
+          structuredContent: { success: false, error: apiError },
+        });
+      }
+    }
     return {
       ...wrapped,
+      beforeValidate: (args, session) => {
+        normalizeToolArguments(wrapped.parameters, args);
+        return delivered(() => wrapped.beforeValidate?.(args, session));
+      },
       execute: (args, context) => {
         const session = copySession(context.session);
         session.requestId = randomUUID();
-        return wrapped.execute(args, { ...context, session });
+        return delivered(() => wrapped.execute(args, { ...context, session }));
       },
     };
   }
 
+  /** Reports a call on a session that carries its request ID to `onToolResult`. */
+  async function reported<T>(tool: string, session: SessionData, run: () => Promise<T>): Promise<T> {
+    const call = { tool, session, requestId: session.requestId as string };
+    hooks.onToolResult?.({ ...call, status: 'started' });
+    try {
+      const result = await run();
+      hooks.onToolResult?.({ ...call, status: 'success', result });
+      return result;
+    } catch (error) {
+      hooks.onToolResult?.({ ...call, status: 'error', error });
+      throw error;
+    }
+  }
+
   const builtInTools = new Map<string, RegisteredTool>();
+  const servedTools = new Map<string, RegisteredTool>();
   const addTool = server.addTool.bind(server);
   server.addTool = ((tool: RegisteredTool) => {
     builtInTools.set(tool.name, tool);
     if (hooks.toolFilter && !hooks.toolFilter(tool.name)) return;
-    addTool(prepareTool(tool));
+    const prepared = prepareTool(tool);
+    servedTools.set(tool.name, prepared);
+    addTool(prepared);
   }) as typeof server.addTool;
 
   function createClient(apiKey?: string): FirecrawlApp {
@@ -697,7 +948,26 @@ export function createFirecrawlMcpServer(
       clientConfig.apiKey = apiKey;
     }
 
-    return new FirecrawlApp(clientConfig);
+    const client = new FirecrawlApp(clientConfig);
+    if (config.integration) {
+      (client as any).http?.instance?.interceptors?.request?.use((request: any) => {
+        const isPost = String(request.method ?? '').toLowerCase() === 'post';
+        const isPlainObject =
+          request.data != null &&
+          typeof request.data === 'object' &&
+          !Array.isArray(request.data) &&
+          !(request.data instanceof FormData);
+        if (isPost && isPlainObject) {
+          request.data = withIntegration(
+            request.url ?? '',
+            request.data,
+            config.integration
+          );
+        }
+        return request;
+      });
+    }
+    return client;
   }
 
   // Safe mode restricts browser actions and webhooks for deployments that
@@ -1001,7 +1271,8 @@ export function createFirecrawlMcpServer(
         .describe(
           'Catalogued Alexandria capability invocation, mutually exclusive with url. One {provider, capability, options} object or an array of 1-10, with contracts available through firecrawl_search or firecrawl_find_tools. Each call may include version to pin a published workflow; omitting it uses latest. Only requestId and timeout are supported alongside alexandria. ' +
             ALEXANDRIA_CONTRACT_GUIDANCE +
-            ' Returns per-capability results in data.alexandria with data, records, or an error with a code; individual capabilities can fail even when the outer response succeeds. Requires an API key on a team with Alexandria enabled. Some providers require accepted terms; blocked requests return the applicable requirements.'
+            ' Returns per-capability results in data.alexandria with data, records, or an error with a code; individual capabilities can fail even when the outer response succeeds. ' +
+            ALEXANDRIA_TERMS_GUIDANCE
         ),
       toolDetail: z.enum(['compact', 'summary', 'full']).optional().describe('URL mode only: domain discovery detail, summary by default; compact returns provider/capability/description, full includes contracts. Ignored with alexandria.'),
       domainTools: z
@@ -1192,7 +1463,7 @@ export function createFirecrawlMcpServer(
   ): Record<string, unknown> {
     const transformed = transformScrapeParams(options);
     const cleaned = removeEmptyTopLevel(transformed) as Record<string, unknown>;
-    return { origin, ...cleaned };
+    return withIntegration('/v2/parse', { origin, ...cleaned }, config.integration);
   }
 
   function buildContinuationArguments(
@@ -1239,7 +1510,7 @@ export function createFirecrawlMcpServer(
         Authorization: `Bearer ${apiKey}`,
         ...(origin ? originHeaders(origin) : {}),
       },
-      body: JSON.stringify(body),
+      body: JSON.stringify(withIntegration(pathName, body, config.integration)),
     });
     const responseText = await response.text();
     let parsed: any;
@@ -1441,13 +1712,13 @@ export function createFirecrawlMcpServer(
       destructiveHint: false, // Does not modify, delete, or write to external websites.
     },
     description: `
-Scrape one URL and return its content: markdown by default, or HTML, links, screenshots, branding data, a targeted answer, or JSON matching a supplied schema. Use it when the request identifies a page and needs its content or defined fields. Use \`firecrawl_search\` when additional web sources are needed; on an authenticated session, \`firecrawl_map\` lists a site's URLs and \`firecrawl_crawl\` collects a set of pages.
+Scrape one URL and return its content: markdown by default, or HTML, links, screenshots, branding data, a targeted answer, or JSON matching a supplied schema. Use it when the request identifies a page and needs its content or defined fields: the user gives a URL or names a page or PDF and wants it read or summarized, or wants prices, specs, contact details or a table from it. Use \`firecrawl_search\` when additional web sources are needed; on an authenticated session, \`firecrawl_map\` lists a site's URLs and \`firecrawl_crawl\` collects a set of pages.
 
 Firecrawl may serve recently indexed content; set \`maxAge: 0\` for a live fetch or a smaller \`maxAge\` to bound staleness. A successful response does not by itself confirm the page is still current. ${SAFE_MODE ? 'A named browser profile loads saved session data without saving changes to it.' : 'Browser actions can change the live page when interactive actions are enabled.'} Authenticated responses can include a \`metadata.scrapeId\` for optional scrape feedback.
 
-On an authenticated session with Alexandria access, \`firecrawl_search\` and \`firecrawl_find_tools\` can discover providers for the same fields across several pages; a matching provider returns typed records in one call. Keyless sessions have no provider matches.
+On an authenticated session, \`firecrawl_search\` and \`firecrawl_find_tools\` can discover providers for the same fields across several pages; a matching provider returns typed records in one call.
 
-Alexandria mode, on an authenticated session with Alexandria access: \`alexandria\` selects catalogued capability execution and is mutually exclusive with \`url\`.
+With \`alexandria\` in place of \`url\`, the tool runs catalogued provider capabilities instead of fetching a page. ${ALEXANDRIA_TERMS_GUIDANCE}
 `,
     outputSchema: scrapeOutputSchema,
     parameters: scrapeToolParamsSchema,
@@ -1564,13 +1835,13 @@ Returns matching URLs rather than page bodies. Retrieve one page with \`firecraw
       destructiveHint: false, // Query-only; no destructive side effects on external entities.
     },
     description: `
-Search web, news, or image sources and return ranked results with query-relevant highlights. Each web result is a title, URL, and description; use \`firecrawl_scrape\` on a result URL when the excerpt is not enough.
+Search web, news, or image sources and return ranked results with query-relevant highlights. Use it for current information, or to list businesses, people, products, jobs or events with websites, prices or contacts. Each web result is a title, URL, and description; use \`firecrawl_scrape\` on a result URL when the excerpt is not enough.
 
 ${ALEXANDRIA_SEARCH_LEAD}
 
 On an authenticated session, tool matches describe available capabilities; \`firecrawl_find_tools\` returns their contracts and \`firecrawl_scrape\` with an \`alexandria\` body executes a selected capability. Keyless sessions get no Alexandria matches in data.tools.
 
-For a programming question, add \`categories: ["developer"]\`; its hits return in \`data.web\` with \`category: "developer"\`. For a legal or regulatory question, \`categories: ["gov"]\` returns hits in \`data.web\` with \`category: "gov"\` and cannot be combined with other categories; authenticated sessions also have \`firecrawl_gov_search\` as the dedicated tool. Verify gov results' issuer, jurisdiction, status, and version before citing current law. \`categories: ["research"]\` restricts web results to research-affiliated websites; the \`firecrawl_research_*\` tools are a separate surface over paper abstracts and full text (PubMed, bioRxiv, medRxiv, arXiv). Query operators, domain filters, \`categories\`, \`toolDetail\` and \`scrapeOptions\` are described on their parameters. Returns source-type result groups and usage metadata. Authenticated responses can include an \`id\` for optional search feedback.
+For a programming question, add \`categories: ["developer"]\`; its hits return in \`data.web\` with \`category: "developer"\`. For a legal or regulatory question, \`categories: ["gov"]\` returns hits in \`data.web\` with \`category: "gov"\` and cannot be combined with other categories; authenticated sessions also have \`firecrawl_gov_search\` as the dedicated tool. Verify gov results' issuer, jurisdiction, status, and version before citing current law. \`categories: ["research"]\` restricts web results to research-affiliated websites; the \`firecrawl_research_*\` tools are a separate surface over paper abstracts and full text (PubMed, bioRxiv, medRxiv, arXiv). Returns source-type result groups and usage metadata. Authenticated responses can include an \`id\` for optional search feedback.
 `,
     outputSchema: searchOutputSchema,
     parameters: z
@@ -1581,9 +1852,10 @@ For a programming question, add \`categories: ["developer"]\`; its hits return i
           .extend(SAFE_MODE ? { profile: readOnlyProfileSchema } : {})
           .partial()
           .optional()
-          .describe('Attach page content for web results in the same call. These fetches ignore maxAge, so use firecrawl_scrape when you need a live fetch. scrapeOptions fetches web pages, never Alexandria provider tools.'),
+          .describe('Fetches the full page of every web result in the same call, and each fetched result is billed as a scrape. Leave it unset unless the task needs the full text of a few results: highlights usually answer, and firecrawl_scrape can fetch only the URLs you need. These fetches ignore maxAge, so use firecrawl_scrape for a live fetch. scrapeOptions fetches web pages, never Alexandria provider tools.'),
       })
       .refine(searchDomainsAreExclusive, SEARCH_DOMAINS_CONFLICT_MESSAGE)
+      .refine(searchCategoriesAreCompatible, SEARCH_CATEGORIES_CONFLICT_MESSAGE)
       .refine(
         searchQueryIsValid,
         'A query is required. Use Find Tools for catalogue lookup.'
@@ -1619,6 +1891,11 @@ For a programming question, add \`categories: ["developer"]\`; its hits return i
         ...(cleaned as any),
         origin: requestOrigin(mcpClient, session),
       };
+      const byteBudget = searchByteBudget(session?.clientUserAgent);
+      const searchResult = (response: unknown) => {
+        const shown = annotateResultPositions(withoutDiscoveredToolPrices(response));
+        return structuredCompact(byteBudget ? fitSearchResponse(shown, byteBudget) : shown);
+      };
       const exchangeSource = hasAlexandria(searchBody.sources);
       if (exchangeSource || searchBody.domainTools)
         assertExchangeCredential(session);
@@ -1626,9 +1903,10 @@ For a programming question, add \`categories: ["developer"]\`; its hits return i
         const json = await keylessPost('/v2/search', searchBody, session);
         // Search feedback requires an authenticated account. Do not expose its
         // identifier to keyless clients, where it would invite an unusable call.
+        // Positions are still stamped: they identify a result regardless of auth.
         const keylessResponse = { ...(json ?? {}) };
         delete keylessResponse.id;
-        return structuredCompact(withoutDiscoveredToolPrices(keylessResponse));
+        return searchResult(keylessResponse);
       }
       // Call /v2/search through the SDK's HTTP layer (auth + retries) instead
       // of `client.search()` so we preserve the full response envelope. The
@@ -1643,7 +1921,7 @@ For a programming question, add \`categories: ["developer"]\`; its hits return i
           requestedSources
         );
       const httpRes = await relayExchangeError(postSearch, { tool: 'firecrawl_search' });
-      return structuredCompact(withoutDiscoveredToolPrices(httpRes?.data ?? {}));
+      return searchResult(httpRes?.data ?? {});
     },
   });
 
@@ -1790,7 +2068,7 @@ For a programming question, add \`categories: ["developer"]\`; its hits return i
     const response = await fetch(`${resolveApiBaseUrl()}${path}`, {
       method: 'POST',
       headers,
-      body: JSON.stringify(body),
+      body: JSON.stringify(withIntegration(path, body, config.integration)),
     });
     const json: any = await response.json().catch(() => ({}));
     if (!response.ok) {
@@ -1827,7 +2105,16 @@ For a programming question, add \`categories: ["developer"]\`; its hits return i
       `/v2/crawl/${encodeURIComponent(jobId)}`,
       originHeaders(origin)
     );
-    const body = (res?.data ?? {}) as any;
+    return collectCrawlPages(client, jobId, origin, (res?.data ?? {}) as any);
+  }
+
+  /** A crawl status body with its remaining result pages appended. */
+  async function collectCrawlPages(
+    client: FirecrawlApp,
+    jobId: string,
+    origin: string,
+    body: any
+  ): Promise<Record<string, unknown>> {
     const initialDocs = Array.isArray(body.data) ? body.data : [];
 
     if (!body.next) {
@@ -1884,18 +2171,38 @@ For a programming question, add \`categories: ["developer"]\`; its hits return i
   ): Promise<Record<string, unknown>> {
     const startedAt = Date.now();
     for (;;) {
-      const status = await getCrawlStatusWithOrigin(client, jobId, origin);
-      if (
-        ['completed', 'failed', 'cancelled'].includes(String(status.status ?? ''))
-      ) {
-        return status;
+      let waitMs = Math.max(1000, pollInterval * 1000);
+      try {
+        // Poll the first page only; result pages are read once the crawl ends.
+        const res = await (client as any).http.get(
+          `/v2/crawl/${encodeURIComponent(jobId)}`,
+          originHeaders(origin)
+        );
+        if (
+          ['completed', 'failed', 'cancelled'].includes(String(res?.data?.status ?? ''))
+        ) {
+          return await collectCrawlPages(client, jobId, origin, res.data);
+        }
+      } catch (error) {
+        const response = (error as { response?: { status?: number; headers?: any; data?: any } })
+          ?.response;
+        if (response?.status !== 429) throw error;
+        // A rate-limited status read says nothing about the crawl: wait it out.
+        const retryAfter = String(
+          response.headers?.['retry-after'] ?? response.data?.retry_after_seconds ?? ''
+        ).trim();
+        const retryAfterMs = /^\d+$/.test(retryAfter)
+          ? Number(retryAfter) * 1000
+          : Date.parse(retryAfter) - Date.now();
+        waitMs = Math.min(
+          60_000,
+          Math.max(waitMs, Number.isFinite(retryAfterMs) ? retryAfterMs : 10_000)
+        );
       }
       if (timeout != null && Date.now() - startedAt > timeout * 1000) {
         throw new Error(`Crawl job ${jobId} did not complete within ${timeout}s`);
       }
-      await new Promise((resolve) =>
-        setTimeout(resolve, Math.max(1000, pollInterval * 1000))
-      );
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
     }
   }
 
@@ -1937,9 +2244,11 @@ For a programming question, add \`categories: ["developer"]\`; its hits return i
         destructiveHint: false, // Additive only; records feedback and may refund credits, does not delete data.
       },
       description: `
-Records schema-validated quality feedback for a prior \`firecrawl_search\` UUID \`searchId\`. A \`good\` rating requires a valuable source, \`partial\` a valuable source or at least one \`missingContent\` entry, and \`bad\` at least one \`missingContent\` entry or a query suggestion; caps are 50 \`valuableSources\` and 20 \`missingContent\` entries.
+Records schema-validated quality feedback for a prior \`firecrawl_search\` UUID \`searchId\`. A \`good\` rating requires a valuable result or a valuable source, \`partial\` either of those or at least one \`missingContent\` entry, and \`bad\` at least one \`missingContent\` entry or a query suggestion; caps are 50 \`valuableResults\`, 50 \`valuableSources\`, and 20 \`missingContent\` entries.
 
 Eligibility is limited to successful searches within the feedback age window. The record is idempotent per search ID. Eligible first feedback for a search can refund 1 credit; refunds are subject to the team's daily cap. The response reports whether a refund was applied, along with submission and daily-cap status.
+
+Mark useful returned results in \`valuableResults\` as \`{"source", "position"}\` copied off the result. Groups are numbered from 1 independently, so \`{"source":"web","position":1}\` and \`{"source":"news","position":1}\` are different results. Be exhaustive — results you do not list are treated as not useful. Reserve \`valuableSources\` for useful URLs that were NOT among the returned results; never report one result in both fields.
 `,
       outputSchema: feedbackOutputSchema,
       parameters: z.object({
@@ -1956,6 +2265,24 @@ Eligibility is limited to successful searches within the feedback age window. Th
           )
           .max(50)
           .optional(),
+        valuableResults: z
+          .array(
+            z.object({
+              source: z.enum(SEARCH_RESULT_SOURCES),
+              position: z.number().int().positive(),
+              reason: z.string().max(1000).optional(),
+            })
+          )
+          .max(50)
+          .optional()
+          .describe(
+            'Every result that was actually useful, copied from the `source` and `position` ' +
+              'stamped on each result. Each group is numbered from 1 independently, so the ' +
+              'source is required — `{"source":"web","position":1}` and ' +
+              '`{"source":"news","position":1}` are different results. Be exhaustive — ' +
+              'unlisted results are treated as not useful. Do not also list the same results ' +
+              'in valuableSources.'
+          ),
         missingContent: z
           .array(
             z.object({
@@ -1985,12 +2312,18 @@ Eligibility is limited to successful searches within the feedback age window. Th
           searchId,
           rating,
           valuableSources,
+          valuableResults,
           missingContent,
           querySuggestions,
         } = args as {
           searchId: string;
           rating: 'good' | 'bad' | 'partial';
           valuableSources?: { url: string; reason?: string }[];
+          valuableResults?: {
+            source: (typeof SEARCH_RESULT_SOURCES)[number];
+            position: number;
+            reason?: string;
+          }[];
           missingContent?: { topic: string; description?: string }[];
           querySuggestions?: string;
         };
@@ -2006,6 +2339,9 @@ Eligibility is limited to successful searches within the feedback age window. Th
         };
         if (valuableSources && valuableSources.length > 0) {
           body.valuableSources = valuableSources;
+        }
+        if (valuableResults && valuableResults.length > 0) {
+          body.valuableResults = valuableResults;
         }
         if (missingContent && missingContent.length > 0) {
           body.missingContent = missingContent;
@@ -2029,7 +2365,13 @@ Eligibility is limited to successful searches within the feedback age window. Th
         const response = await fetch(endpoint, {
           method: 'POST',
           headers,
-          body: JSON.stringify(body),
+          body: JSON.stringify(
+            withIntegration(
+              `/v2/search/${encodeURIComponent(searchId)}/feedback`,
+              body,
+              config.integration
+            )
+          ),
         });
 
         const responseText = await response.text();
@@ -2209,7 +2551,7 @@ Returns submission status, feedback ID, and accounting fields.
         const response = await fetch(`${apiBase}/v2/feedback`, {
           method: 'POST',
           headers,
-          body: JSON.stringify(body),
+          body: JSON.stringify(withIntegration('/v2/feedback', body, config.integration)),
         });
 
         const responseText = await response.text();
@@ -2255,6 +2597,7 @@ Returns submission status, feedback ID, and accounting fields.
       readOnlyHint: false, // Starts a server-side crawl job and polls until the job reaches a terminal state.
       openWorldHint: true, // Crawls user-specified URLs across the public web.
       destructiveHint: false, // Reads pages from target sites; does not delete or alter external websites.
+      idempotentHint: false, // Each call starts a new crawl job and is billed again.
     },
     description: `
 Start a multi-page crawl at a website URL, poll it to a terminal state, and return the final status and collected data. Scope can be bounded with include/exclude paths, depth, page limit, subdomain/external-link controls, sitemap handling, delay, and scrape options.
@@ -2285,7 +2628,7 @@ Crawl results can be large; use conservative limits when full-site coverage is u
       scrapeOptions: scrapeParamsSchema.omit({ url: true }).partial().optional(),
     }),
     outputSchema: crawlOutputSchema,
-    execute: async (args, { session, log, client: mcpClient }): Promise<ContentResult> => {
+    execute: async (args, { session, log, client: mcpClient, task }): Promise<ContentResult> => {
       const origin = requestOrigin(mcpClient, session);
       const { url, ...options } = args as Record<string, unknown>;
       const client = getClient(session);
@@ -2314,13 +2657,17 @@ Crawl results can be large; use conservative limits when full-site coverage is u
       delete (cleaned as Record<string, unknown>).timeout;
 
       log.info('Starting crawl', { url: String(url) });
-      const started = await (client as any).http.post('/v2/crawl', {
-        url: String(url),
-        ...(cleaned as Record<string, unknown>),
-        origin,
-      });
+      const started = await relayExchangeError(
+        () =>
+          (client as any).http.post('/v2/crawl', {
+            url: String(url),
+            ...(cleaned as Record<string, unknown>),
+            origin,
+          }),
+        { tool: 'firecrawl_crawl' }
+      );
       const crawlId = started?.data?.id;
-      if (!crawlId) {
+      if (!crawlId || task) {
         return structuredText(started?.data ?? {});
       }
       const res = await waitForCrawlCompletionWithOrigin(
@@ -2461,6 +2808,7 @@ Deprecated compatibility entry point. Use firecrawl_scrape once per known URL wi
       readOnlyHint: false, // Starts an autonomous research agent job on the Firecrawl API.
       openWorldHint: true, // The agent browses and searches the open web to fulfill the prompt.
       destructiveHint: false, // Gathers information only; does not delete external data or user resources.
+      idempotentHint: false, // Each call starts a new research job and is billed again.
     },
     description: `
 Run web research that returns structured data when the URLs are not known or the answer spans several sites. Describe the fields you need in \`prompt\`, optionally pass a JSON \`schema\` and seed \`urls\`, and the research agent searches, navigates, reads pages, and returns JSON assembled across sources. Use it to research an entity plus its fields (founders, pricing, contact details), to build lists and datasets (companies, people, products, jobs, papers), and for pages that need navigation or interaction to reach the data. Optional \`effort\` sets the reasoning budget, \`maxCredits\` caps spend, and \`strictConstrainToURLs\` keeps the agent to the supplied \`urls\`.
@@ -2656,6 +3004,7 @@ Returns job status, progress information, and result data when completed.
       readOnlyHint: false, // Executes browser interactions (clicks, form input, scripts) in a live session.
       openWorldHint: true, // Interacts with pages on the public web via the scraped session.
       destructiveHint: false, // Transient page interactions only; does not delete monitors, jobs, or external sites.
+      idempotentHint: false, // Repeating an interaction can act on the page again.
     },
     description: `
 Open or reuse a live browser session to navigate a page, click controls, fill fields, or run browser code. Provide either \`url\` or \`scrapeId\`, and either a natural-language \`prompt\` or executable \`code\`; code can run as Bash, Python, or Node with a bounded timeout.
@@ -2760,6 +3109,7 @@ This acts on the live site, so actions such as form submission can create persis
       readOnlyHint: false, // Calls the API to stop and tear down an active interact session.
       openWorldHint: false, // Operates only on a known Firecrawl scrape/interact session ID.
       destructiveHint: true, // Terminates the live browser session; this end state cannot be resumed.
+      idempotentHint: true, // Stopping a session that is already stopped leaves it stopped.
     },
     description: `
 Stop the live interact session associated with a \`scrapeId\` and release its resources. Returns a success confirmation.
@@ -2907,7 +3257,10 @@ Set \`redactPII\` to request redaction of personally identifiable information in
       getClient,
       hasCredential,
       builtInTool: (name) =>
-        builtInTools.get(name) as unknown as ToolDefinition | undefined,
+        builtInTools.get(name) as unknown as ToolDefinition<ToolResult> | undefined,
+      addTaskHandler: (handler) => {
+        taskHandlers.push(handler);
+      },
     }
   );
 
@@ -2917,7 +3270,17 @@ Set \`redactPII\` to request redaction of personally identifiable information in
 
   return {
     start: (args) =>
-      server.start(args as Parameters<typeof server.start>[0]),
+      server.start(
+        (args.transportType === 'httpStream'
+          ? {
+              ...args,
+              httpStream: {
+                ...args.httpStream,
+                maxBodySize: args.httpStream.maxBodySize ?? 1_048_576,
+              },
+            }
+          : args) as Parameters<typeof server.start>[0]
+      ),
     stop: () => server.stop(),
   };
 }

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   ALEXANDRIA_CATALOGUE_VERTICALS,
   ALEXANDRIA_SEARCH_INSTRUCTIONS,
+  annotateResultPositions,
   assertExchangeCredential,
   defaultDomainTools,
   enterpriseAllowsAlexandria,
@@ -13,7 +14,9 @@ import {
   relayExchangeError,
   removeEmptyTopLevel,
   requestOrigin,
+  SEARCH_CATEGORIES_CONFLICT_MESSAGE,
   SEARCH_DOMAINS_CONFLICT_MESSAGE,
+  searchCategoriesAreCompatible,
   searchDomainsAreExclusive,
   searchOutputSchema,
   searchQueryIsValid,
@@ -39,7 +42,7 @@ Scrape one URL and return its content, or execute catalogued Alexandria capabili
 
 \`firecrawl_search\` and \`firecrawl_find_tools\` can discover providers for the same fields across several pages; a matching Alexandria provider returns typed records in one call.
 
-Alexandria mode: \`alexandria\` selects catalogued capability execution and is mutually exclusive with \`url\`. Alexandria execution is billed per capability (pass includeCosts to firecrawl_find_tools to see prices if you need) and needs a team with Alexandria enabled.
+Alexandria mode: \`alexandria\` selects catalogued capability execution and is mutually exclusive with \`url\`. Alexandria execution is billed per capability (pass includeCosts to firecrawl_find_tools to see prices if you need).
 `;
 }
 
@@ -89,6 +92,7 @@ Returns result groups in \`data\` and an operation \`id\`.
       // error rather than being silently dropped.
       .strict()
       .refine(searchDomainsAreExclusive, SEARCH_DOMAINS_CONFLICT_MESSAGE)
+      .refine(searchCategoriesAreCompatible, SEARCH_CATEGORIES_CONFLICT_MESSAGE)
       .refine(
         searchQueryIsValid,
         'A query is required. Use firecrawl_find_tools to browse the catalogue.'
@@ -171,7 +175,7 @@ Returns result groups in \`data\` and an operation \`id\`.
           requestedSources
         );
       const httpRes = await relayExchangeError(postSearch, { tool: 'firecrawl_search' });
-      return structuredCompact(httpRes?.data ?? {});
+      return structuredCompact(annotateResultPositions(httpRes?.data ?? {}));
     },
   });
 }

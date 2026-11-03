@@ -720,13 +720,16 @@ test('search firecrawl_search forwards the developer category in the web group',
   assert.equal(searchCalls.length, 1);
   assert.deepEqual(searchCalls[0].body.categories, ['developer']);
 
-  // The tool returns the API envelope unchanged, so the developer-tagged web
-  // result must survive into the tool result without a legacy developer group.
+  // The developer-tagged web result must survive into the tool result without
+  // a legacy developer group. The tool adds only the (source, position)
+  // coordinates every result now carries for search feedback.
   const envelope = JSON.parse(message.result.content[0].text);
   assert.deepEqual(envelope.data.web, [
     {
       category: 'developer',
       description: 'The matched passage.',
+      position: 1,
+      source: 'web',
       title: 'Fix the retry loop',
       url: 'https://github.com/firecrawl/firecrawl/issues/1',
     },
@@ -892,9 +895,7 @@ test('search companion turns a Core credential rejection into recovery', async (
   const result = parseSseJson(await res.text()).result;
   assert.equal(result.isError, true);
   assert.equal(result.content[0].text, INVALID_API_KEY_MESSAGE);
-  assert.equal(result.structuredContent.code, 'CREDENTIAL_INVALID');
-  assert.equal(result.structuredContent.message, INVALID_API_KEY_MESSAGE);
-  assert.equal(result.structuredContent.next_actions, undefined);
+  assert.equal(result.structuredContent, undefined);
   assert.equal(backend.requests.some((request) => request.url === '/v2/search'), true);
   assert.equal(
     backend.requests.filter((request) => request.url === '/api/oauth/introspect').length,

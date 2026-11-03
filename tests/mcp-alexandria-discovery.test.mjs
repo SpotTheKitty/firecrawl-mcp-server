@@ -31,8 +31,9 @@ test('find_tools validates urls at runtime without publishing a schema pattern',
   assert.equal(urls.items.format, undefined);
 
   const call = arguments_ => client.request('tools/call', { name: 'firecrawl_find_tools', arguments: arguments_ });
-  await call({ urls: ['HTTPS://www.amazon.com/dp/B0CX23V2ZK'] });
-  assert.deepEqual(api.requests.at(-1).body.alexandria.options.urls, ['HTTPS://www.amazon.com/dp/B0CX23V2ZK']);
+  const valid = ['https://www.youtube.com/watch?v=abc', 'https://example.com/a', 'HTTPS://www.amazon.com/dp/B0CX23V2ZK'];
+  await call({ urls: valid });
+  assert.deepEqual(api.requests.at(-1).body.alexandria.options.urls, valid);
 
   const before = api.requests.length;
   for (const url of ['www.amazon.com', 'https:www.amazon.com', 'ftp://example.com/file', 'javascript:alert(1)']) {
@@ -40,6 +41,32 @@ test('find_tools validates urls at runtime without publishing a schema pattern',
     assert(rejected instanceof Error || rejected.isError, `expected ${url} to be rejected`);
   }
   assert.equal(api.requests.length, before);
+});
+
+test('discovery sends a level the catalogue accepts for the other arguments', async (t) => {
+  const { api, client } = await startStdioWithApi(t);
+  const sent = async arguments_ => {
+    const before = api.requests.length;
+    const result = await client.request('tools/call', { name: 'firecrawl_find_tools', arguments: arguments_ });
+    assert.notEqual(result.isError, true, JSON.stringify(arguments_));
+    assert.equal(api.requests.length, before + 1, JSON.stringify(arguments_));
+    return api.requests.at(-1).body.alexandria.options;
+  };
+  for (const level of ['providers', 'groups', 'categories']) {
+    const options = await sent({ query: 'stock quotes', level });
+    assert.equal(options.level, 'tools', level);
+    assert.equal(options.query, 'stock quotes');
+  }
+  assert.equal((await sent({ providers: ['fred'], level: 'providers', expand: ['options'] })).level, 'tools');
+  assert.equal((await sent({ categories: ['finance'], expand: ['options'] })).level, 'tools');
+  const index = await client.request('tools/call', { name: 'firecrawl_find_tools', arguments: { level: 'categories', expand: ['options'] } });
+  assert.equal(index.isError, true);
+  const scoped = await sent({ capabilities: ['series/observations'], level: 'providers' });
+  assert.equal(scoped.level, 'providers');
+  assert.deepEqual(scoped.expand, []);
+  assert.equal((await sent({ categories: ['finance'], level: 'providers', expand: [] })).level, 'providers');
+  assert.equal((await sent({ categories: ['finance'], level: 'groups' })).level, 'groups');
+  assert.equal((await sent({ query: 'stock quotes', level: 'tools' })).level, 'tools');
 });
 
 test('discovery output never carries per-capability prices', async (t) => {
