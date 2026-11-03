@@ -10,6 +10,17 @@
 ### Changed
 
 - Tool descriptions name the merged catalogue prices and limits: Carbon Arc is 1000 credits a call; People Data Labs `person/enrich` and `person/identify` are 60 credits per successful call, and `person/search` and `person/bulk` are 50 credits per returned or matched record, with misses free; Influencers.club discovery is 45 credits per creator returned. Fiber's price stays on the tool's `creditsCost`. Government Index and Research Index calls are free within a daily plan limit (1000 a day on Free, Hobby and Standard, 2000 on Growth, unlimited on Scale and Enterprise).
+- The Gemini CLI extension pin follows this release, `npx -y firecrawl-mcp@3.37.0`.
+
+## [3.36.1] - 2026-11-03
+
+### Changed
+
+- The `firecrawl` JS SDK dependency moves from 4.50.0 to 4.51.0. That release adds the Government Index filters (`jurisdiction`, `court`, `courtType`, `cites`, `domain`) to the SDK's `govSearch`, `location` and `zeroDataRetention` to agent requests, and `insufficient_credits` and `zeroDataRetention` to the agent trace types. The server uses none of them: `firecrawl_gov_search` already sends its filters through the SDK's HTTP client, and `firecrawl_agent` offers neither `location` nor `zeroDataRetention`, so tools, schemas and results are unchanged.
+
+### Fixed
+
+- The Gemini CLI extension starts the firecrawl-mcp release it ships, `npx -y firecrawl-mcp@3.36.1`, instead of `npx -y firecrawl-mcp`. Without a version, npm picks the newest release whose `engines` accepts the running Node, so on Node 20, which Gemini CLI supports, the extension ran firecrawl-mcp 3.22.2. npm installs an exact version as asked, and 3.36.1 starts on Node 20 with an engine warning. The pin moves with each release: a test checks that it matches the package version.
 
 ## [3.36.0] - 2026-10-27
 
